@@ -1,0 +1,13 @@
+build/
+.gradle/
+.kotlin/
+*.jar
+__pycache__/
+*.pyc
+*.log
+local.properties
+*.jks
+*.keystore
+*.pem
+*.key
+retrosyncd.conf

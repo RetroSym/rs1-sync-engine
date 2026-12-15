@@ -5,6 +5,8 @@
 
 #include "rs_engine.h"
 
+#define RS_MAX_IAPS 6
+
 class RsConfig
     {
 public:
@@ -19,7 +21,11 @@ public:
     int autoSync;
     int interval;          // minutes, 0 = off
     int chunk;
-    int iap;               // native only: remembered access point, 0 = ask
+    int iap;               // native only: the access point used last, 0 = ask
+    // native only: the Wi-Fi access points that worked, the last used first
+    // ("iaps = 12,7,3"); a sync tries them all before it asks
+    int iaps[RS_MAX_IAPS];
+    int iapCount;
     RsStr serverName;      // native only: the server's name from its pairing QR
     int generatedDevice;   // Load() made up a new device id (save it)
     RsVec<RsFolder*> folders;
@@ -35,7 +41,11 @@ public:
     void AddFolder(RsFolder* f) { folders.Append(f); }
     void RemoveFolder(int i);
     void ClearFolders();
+    // an access point that worked: first in the list; true when that changed it
+    bool UseIap(int id);
+    void ForgetIaps();
 private:
+    void AddIap(int id);
     void Set(const RsStr& k, const RsStr& v);
     RsPlatform& iPlat;
     RsConfig(const RsConfig&);

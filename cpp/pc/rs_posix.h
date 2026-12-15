@@ -22,6 +22,7 @@ public:
     unsigned Random();
     RsSocket* Connect(const char* host, int port, int timeoutSec, RsStr& err);
     RsUdp* OpenUdp();
+    int LocalNet(RsStr& addr, RsStr& mask, RsStr& gateway);
     void Log(const char* msg);
 private:
     bool iEcho;

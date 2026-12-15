@@ -8,6 +8,10 @@
 //   rssync_cli enc PATH... | dec TEXT...
 //   rssync_cli discover --port P [--timeout MS] [--extra HOST]
 //   rssync_cli probe --host H --port P --key K --device D --folder NAME
+//   rssync_cli locate --host H --port P --key K --device D --folder NAME [--name N] [--dport P]
+//   rssync_cli sync ... --robust 1 [--name N] [--dport P] [--quick S]: the way the
+//              apps run it (rs_sync_folder: find a server that moved, reconnect);
+//              also prints "TARGET host port moved" 
 //   rssync_cli config IN OUT           load IN, print it, save it as OUT
 //   rssync_cli folders norm PATH...    phone path normalising (rs_folders)
 //   rssync_cli folders safe TEXT...    server folder name made safe
@@ -54,6 +58,56 @@ static const char* arg(int argc, char** argv, const char* name, const char* def)
     return def;
     }
 
+static int print_result(int r, RsSession& s)
+    {
+    if (r == RS_ESYNC)
+        {
+        printf("ERROR %s\n", s.error.c());
+        return 2;
+        }
+    if (r == RS_ECANCEL)
+        {
+        printf("CANCELLED\n");
+        return 3;
+        }
+    RsStats& st = s.stats;
+    printf("STATS %d %d %lld %lld %d %d %d\n", st.sent, st.got, st.bytesSent, st.bytesGot,
+           st.deletedLocal, st.deletedRemote, st.conflicts);
+    printf("MIRROR %d %d %d %d\n", st.mirrorDeleted, st.mirrorPending, st.mirrorKept,
+           st.mirrorBlocked);
+    for (int i = 0; i < st.errors.Count(); i++)
+        printf("ERR %s\t%s\n", st.errors[i]->rel.c(), st.errors[i]->msg.c());
+    RsStr sum;
+    st.Summary(sum);
+    printf("SUMMARY %s\n", sum.c());
+    printf("SERVER %s\n", s.serverName.c());
+    return 0;
+    }
+
+static int cmd_sync_robust(int argc, char** argv, PosixPlatform& plat, RsFolder& f,
+                           CliCallbacks& cb)
+    {
+    RsTarget t(arg(argc, argv, "--host", "127.0.0.1"), atoi(arg(argc, argv, "--port", "8388")),
+               arg(argc, argv, "--name", ""));
+    t.discoveryPort = atoi(arg(argc, argv, "--dport", "8389"));
+    t.quickTimeout = atoi(arg(argc, argv, "--quick", "12"));
+    RsSession* s = 0;
+    int r = rs_sync_folder(plat, t, f, arg(argc, argv, "--key", ""), arg(argc, argv, "--device", "pc"),
+                           arg(argc, argv, "--state", "state"), &cb,
+                           atoi(arg(argc, argv, "--chunk", "32768")),
+                           atoi(arg(argc, argv, "--pipeline", "3")),
+                           atoi(arg(argc, argv, "--approve", "0")), s);
+    printf("TARGET %s %d %d\n", t.host.c(), t.port, t.moved ? 1 : 0);
+    if (!s)
+        {
+        printf("ERROR out of memory\n");
+        return 2;
+        }
+    int code = print_result(r, *s);
+    delete s;
+    return code;
+    }
+
 static int cmd_sync(int argc, char** argv)
     {
     PosixPlatform plat(getenv("RS_LOG") != 0);
@@ -64,6 +118,8 @@ static int cmd_sync(int argc, char** argv)
     f.SetIgnores(arg(argc, argv, "--ignores", ""));
     f.mirrorDelete = atoi(arg(argc, argv, "--mirror-delete", "0"));
     CliCallbacks cb(atoi(arg(argc, argv, "--cancel-after", "-1")));
+    if (atoi(arg(argc, argv, "--robust", "0")))
+        return cmd_sync_robust(argc, argv, plat, f, cb);
     RsSession s(plat, arg(argc, argv, "--host", "127.0.0.1"),
                 atoi(arg(argc, argv, "--port", "8388")), arg(argc, argv, "--key", ""),
                 arg(argc, argv, "--device", "pc"), f, arg(argc, argv, "--state", "state"),
@@ -125,6 +181,35 @@ static int cmd_probe(int argc, char** argv)
     return r == RS_OK ? 0 : 2;
     }
 
+// bcast ADDR MASK [ADDR MASK ...]: one broadcast address per pair, "-" if none
+static int cmd_bcast(int argc, char** argv)
+    {
+    for (int i = 2; i + 1 < argc; i += 2)
+        {
+        RsStr out;
+        rs_bcast_addr(argv[i], argv[i + 1], out);
+        printf("%s\n", out.Empty() ? "-" : out.c());
+        }
+    return 0;
+    }
+
+static int cmd_locate(int argc, char** argv)
+    {
+    PosixPlatform plat(getenv("RS_LOG") != 0);
+    RsStr host, out;
+    int port = 0;
+    int r = rs_locate(plat, arg(argc, argv, "--host", "127.0.0.1"),
+                      atoi(arg(argc, argv, "--port", "8388")), arg(argc, argv, "--key", ""),
+                      arg(argc, argv, "--device", "pc"), arg(argc, argv, "--folder", "photos"),
+                      arg(argc, argv, "--name", ""), host, port, out, 0,
+                      atoi(arg(argc, argv, "--dport", "8389")));
+    if (r == RS_OK)
+        printf("FOUND %s %d %s\n", host.c(), port, out.c());
+    else
+        printf("ERROR %s\n", out.c());
+    return r == RS_OK ? 0 : 2;
+    }
+
 static int cmd_config(int argc, char** argv)
     {
     if (argc < 4)
@@ -146,6 +231,21 @@ static int cmd_config(int argc, char** argv)
                rs_mode_name(c.folders[i]->mode), ign.c());
         if (c.folders[i]->mirrorDelete)
             printf("mirror_delete=%s\n", c.folders[i]->name.c());
+        }
+    // extra arguments: access points that worked, in the order the syncs used them
+    for (int i = 4; i < argc; i++)
+        {
+        if (!strcmp(argv[i], "forget"))
+            c.ForgetIaps();
+        else
+            c.UseIap(atoi(argv[i]));
+        }
+    if (c.iapCount)
+        {
+        printf("iap=%d\niaps=", c.iap);
+        for (int i = 0; i < c.iapCount; i++)
+            printf(i ? ",%d" : "%d", c.iaps[i]);
+        printf("\n");
         }
     c.path = argv[3];
     return c.Save() == 0 ? 0 : 2;
@@ -262,6 +362,10 @@ int main(int argc, char** argv)
         return cmd_discover(argc, argv);
     if (!strcmp(cmd, "probe"))
         return cmd_probe(argc, argv);
+    if (!strcmp(cmd, "locate"))
+        return cmd_locate(argc, argv);
+    if (!strcmp(cmd, "bcast"))
+        return cmd_bcast(argc, argv);
     if (!strcmp(cmd, "config"))
         return cmd_config(argc, argv);
     if (!strcmp(cmd, "folders"))

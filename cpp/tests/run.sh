@@ -2,6 +2,8 @@
 # Builds the portable C++ sync engine and the QR decoder for the PC (g++/gcc,
 # no Symbian needed) and runs the tests:
 #   - test_native.py: the engine end to end against the real pc/retrosyncd.py
+#   - test_network.py: a server that moved (new Wi-Fi, hotspot) is found
+#     again, a dropped connection is resumed in the same sync
 #   - test_mirror.py: "delete on this phone when deleted on Android", against
 #     retrosyncd and (when kotlin/engine/build/libs/engine-all.jar is built)
 #     the Android app's Kotlin server
@@ -38,6 +40,7 @@ $CXX $CXXFLAGS $QPROF -o build/rsqr_cli engine/qr_scan.cpp engine/qr_libc.cpp en
   build/qr/version_db.o build/qr/qr_glue.o
 if [ -z "$QR_ONLY" ]; then
   python3 tests/test_native.py "$@"
+  python3 tests/test_network.py "$@"
   (cd tests && python3 test_mirror.py "$@")
   python3 tests/test_folders.py "$@"
 fi

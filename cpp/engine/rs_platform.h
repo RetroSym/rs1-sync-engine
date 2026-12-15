@@ -71,6 +71,17 @@ public:
     // network: 0 on failure, with a message for the user in err
     virtual RsSocket* Connect(const char* host, int port, int timeoutSec, RsStr& err) = 0;
     virtual RsUdp* OpenUdp() = 0;
+    // the IPv4 network the phone is on now (Wi-Fi or a phone's hotspot), as
+    // dotted quads: this device's address, the netmask and the default
+    // gateway (an Android hotspot is the gateway of its clients). Any of them
+    // may come back empty. 0 when something was found, <0 when not known.
+    virtual int LocalNet(RsStr& addr, RsStr& mask, RsStr& gateway) { return -1; }
+    // forget the network connection, so the next Connect() starts a fresh
+    // one (after the Wi-Fi dropped or changed). Nothing to do on a PC.
+    virtual void ResetNet() {}
+    // false when there is no network connection at all (none chosen, no
+    // Wi-Fi in range): then looking for a server that moved is pointless
+    virtual bool NetUp() { return true; }
 
     virtual void Log(const char* msg) = 0;
     };

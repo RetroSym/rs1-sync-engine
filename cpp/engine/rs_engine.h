@@ -13,7 +13,7 @@
 #include "rs_core.h"
 #include "rs_platform.h"
 
-#define RS_VERSION "1.0.5"
+#define RS_VERSION "1.1.0"
 #define RS_PROTO "RETROSYNC/1"
 #define RS_DEFAULT_PORT 8388
 #define RS_DISCOVERY_PORT 8389
@@ -49,11 +49,16 @@ private:
     RsFolder& operator=(const RsFolder&);
     };
 
+enum { RS_PHASE_SYNC = 0, RS_PHASE_FIND = 1, RS_PHASE_RECONNECT = 2 };
+
 class RsCallbacks
     {
 public:
     virtual ~RsCallbacks() {}
     virtual bool Cancelled() = 0;
+    // what rs_sync_folder() is doing: syncing, looking for a server that
+    // moved, or connecting again after the connection dropped
+    virtual void Phase(int phase) {}
     virtual void Progress(const char* rel, int direction, rs_i64 fileDone, rs_i64 fileTotal,
                           rs_i64 done, rs_i64 total) = 0;
     };
@@ -119,6 +124,14 @@ public:
     // mirrored deletions: how many the user has just confirmed (the
     // stats.mirrorPending of the sync before); 0 = none
     int mirrorApproved;
+    // seconds the TCP connect may take (60 by default; the app uses less so
+    // a server that moved is looked for sooner)
+    int connectTimeout;
+    // why Run() ended early: the server did not answer at all (wrong
+    // address, other Wi-Fi, server off), or the connection dropped part way
+    // through (the rest waits; running the session again resumes it)
+    bool unreachable;
+    bool lostConnection;
     RsStats stats;
     RsStr error;
     RsStr serverName;
@@ -200,7 +213,62 @@ int rs_discover(RsPlatform& plat, int port, int timeoutMs, const RsVec<RsStr>* e
                 RsVec<RsServerInfo*>& found, RsCallbacks* cb);
 // log in without syncing: RS_OK with the server's name, or RS_ESYNC with a message
 int rs_probe(RsPlatform& plat, const char* host, int port, const char* key, const char* device,
-             const char* folder, RsStr& nameOrError);
+             const char* folder, RsStr& nameOrError, int timeoutSec = 10);
+
+// Find the paired server again when its saved address does not answer: the
+// Android phone got a new address from the router, the phones moved to
+// another Wi-Fi, or to the Android phone's own hotspot. Asks on every route
+// that can reach it (broadcast, this network's broadcast, the gateway, which
+// is the Android phone when the Nokia is on its hotspot, the saved address),
+// then logs in with the key to each server that answers, the one with the
+// saved name first, so only the server that knows this phone's key counts.
+// RS_OK: host and port are where it is now, nameOrError its name.
+// RS_ESYNC: nameOrError says what was tried. "wantName" may be empty.
+int rs_locate(RsPlatform& plat, const char* lastHost, int lastPort, const char* key,
+              const char* device, const char* folder, const char* wantName,
+              RsStr& host, int& port, RsStr& nameOrError, RsCallbacks* cb,
+              int discoveryPort = RS_DISCOVERY_PORT);
+
+// Where the server is for one run over several folders; rs_sync_folder()
+// updates it (a server that moved is looked for once per run).
+class RsTarget
+    {
+public:
+    RsTarget(const char* aHost, int aPort, const char* aName)
+        : host(aHost), port(aPort > 0 ? aPort : RS_DEFAULT_PORT), name(aName ? aName : ""),
+          quickTimeout(12), discoveryPort(RS_DISCOVERY_PORT), searched(false), moved(false),
+          gone(false) {}
+    RsStr host;
+    int port;
+    RsStr name;            // the server's name (from its QR), may be empty
+    int quickTimeout;      // seconds for the first connect at the saved address
+    int discoveryPort;
+    bool searched;         // rs_locate() already ran in this run
+    bool moved;            // found at another address: save host/port
+    bool gone;             // not found: the remaining folders fail at once
+    RsStr goneMsg;
+private:
+    RsTarget(const RsTarget&);
+    RsTarget& operator=(const RsTarget&);
+    };
+
+// One folder the way the apps run it: a quick connect to the saved address;
+// when nothing answers, rs_locate() and the folder again at the new address;
+// when the connection drops part way, up to two more runs on a fresh
+// connection (they resume). "out" is the last session (results, stats,
+// error); the caller deletes it.
+int rs_sync_folder(RsPlatform& plat, RsTarget& target, const RsFolder& folder, const char* key,
+                   const char* device, const char* stateDir, RsCallbacks* cb, int chunk,
+                   int pipeline, int approve, RsSession*& out);
+
+// IPv4 helpers: dotted quad <-> 32-bit value (false when not a plain IPv4)
+// true when "host" is an IPv4 address outside the network this phone is on
+// now (its address and mask), so connecting to it can only time out
+bool rs_off_net(RsPlatform& plat, const char* host);
+bool rs_ipv4_parse(const char* s, unsigned& out);
+void rs_ipv4_format(unsigned v, RsStr& out);
+// the broadcast address of addr/mask ("192.168.43.255"); empty if unknown
+void rs_bcast_addr(const char* addr, const char* mask, RsStr& out);
 
 void rs_safe_name(const char* name, RsStr& out);
 bool rs_rel_ok(const char* rel);   // no "..", ":", "\", control or FAT-illegal characters

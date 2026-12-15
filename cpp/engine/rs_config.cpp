@@ -3,7 +3,7 @@
 
 RsConfig::RsConfig(RsPlatform& plat)
     : port(RS_DEFAULT_PORT), name("phone"), autoSync(1), interval(0), chunk(RS_CHUNK), iap(0),
-      generatedDevice(0),
+      iapCount(0), generatedDevice(0),
       iPlat(plat)
     {
     }
@@ -18,6 +18,48 @@ void RsConfig::ClearFolders()
     for (int i = 0; i < folders.Count(); i++)
         delete folders[i];
     folders.Clear();
+    }
+
+void RsConfig::AddIap(int id)
+    {
+    if (id <= 0)
+        return;
+    for (int i = 0; i < iapCount; i++)
+        {
+        if (iaps[i] == id)
+            return;
+        }
+    if (iapCount < RS_MAX_IAPS)
+        iaps[iapCount++] = id;
+    iap = iaps[0];
+    }
+
+bool RsConfig::UseIap(int id)
+    {
+    if (id <= 0 || (iapCount > 0 && iaps[0] == id))
+        return false;
+    int at = iapCount < RS_MAX_IAPS ? iapCount : RS_MAX_IAPS - 1;
+    for (int i = 0; i < iapCount; i++)
+        {
+        if (iaps[i] == id)
+            {
+            at = i;
+            break;
+            }
+        }
+    for (int i = at; i > 0; i--)
+        iaps[i] = iaps[i - 1];
+    iaps[0] = id;
+    if (at == iapCount)
+        iapCount++;
+    iap = id;
+    return true;
+    }
+
+void RsConfig::ForgetIaps()
+    {
+    iapCount = 0;
+    iap = 0;
     }
 
 void RsConfig::StateDir(RsStr& out) const
@@ -59,7 +101,23 @@ void RsConfig::Set(const RsStr& k, const RsStr& v)
     else if (k.Eq("chunk"))
         to_int(v, chunk);
     else if (k.Eq("iap"))
-        to_int(v, iap);
+        {
+        int id = 0;
+        if (to_int(v, id))
+            AddIap(id);
+        }
+    else if (k.Eq("iaps"))
+        {
+        RsVec<RsStr> bits;
+        rs_split(v.c(), ',', bits);
+        for (int i = 0; i < bits.Count(); i++)
+            {
+            bits[i].Strip();
+            int id = 0;
+            if (to_int(bits[i], id))
+                AddIap(id);
+            }
+        }
     else if (k.Eq("server_name"))
         serverName = v;
     }
@@ -178,8 +236,21 @@ int RsConfig::Save()
     o.Add("auto_sync = ").AddInt(autoSync).AddC('\n');
     o.Add("interval = ").AddInt(interval).AddC('\n');
     o.Add("chunk = ").AddInt(chunk).AddC('\n');
-    if (iap)
-        o.Add("iap = ").AddInt(iap).AddC('\n');
+    if (iapCount)
+        {
+        o.Add("iap = ").AddInt(iaps[0]).AddC('\n');
+        if (iapCount > 1)
+            {
+            o.Add("iaps = ");
+            for (int k = 0; k < iapCount; k++)
+                {
+                if (k)
+                    o.AddC(',');
+                o.AddInt(iaps[k]);
+                }
+            o.AddC('\n');
+            }
+        }
     // the Python app ignores both lines (and drops them when it saves)
     if (!serverName.Empty())
         o.Add("server_name = ").Add(serverName).AddC('\n');

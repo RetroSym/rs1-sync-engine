@@ -3,6 +3,8 @@
 #include "rs_posix.h"
 
 #include <dirent.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -286,6 +288,67 @@ RsUdp* PosixPlatform::OpenUdp()
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
     return new PosixUdp(fd);
+    }
+
+// RS_FAKE_NET="addr,mask,gateway" stands in for the real network in tests
+// (an empty part means "not known"); otherwise the first IPv4 interface that
+// is up and not loopback, and the default route from /proc/net/route
+int PosixPlatform::LocalNet(RsStr& addr, RsStr& mask, RsStr& gateway)
+    {
+    addr.Clear();
+    mask.Clear();
+    gateway.Clear();
+    const char* fake = getenv("RS_FAKE_NET");
+    if (fake)
+        {
+        RsVec<RsStr> bits;
+        rs_split(fake, ',', bits);
+        if (bits.Count() > 0) addr = bits[0];
+        if (bits.Count() > 1) mask = bits[1];
+        if (bits.Count() > 2) gateway = bits[2];
+        return (addr.Empty() && gateway.Empty()) ? -1 : 0;
+        }
+    struct ifaddrs* ifs = 0;
+    if (getifaddrs(&ifs) == 0)
+        {
+        for (struct ifaddrs* i = ifs; i; i = i->ifa_next)
+            {
+            if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP) ||
+                (i->ifa_flags & IFF_LOOPBACK))
+                continue;
+            char h[64];
+            inet_ntop(AF_INET, &((struct sockaddr_in*)i->ifa_addr)->sin_addr, h, sizeof(h));
+            addr = h;
+            if (i->ifa_netmask)
+                {
+                inet_ntop(AF_INET, &((struct sockaddr_in*)i->ifa_netmask)->sin_addr, h, sizeof(h));
+                mask = h;
+                }
+            break;
+            }
+        freeifaddrs(ifs);
+        }
+    FILE* f = fopen("/proc/net/route", "r");
+    if (f)
+        {
+        char line[256];
+        while (fgets(line, sizeof(line), f))
+            {
+            char ifn[64];
+            unsigned dest, gw;
+            if (sscanf(line, "%63s %x %x", ifn, &dest, &gw) == 3 && dest == 0 && gw)
+                {
+                struct in_addr a;
+                a.s_addr = gw;
+                char h[64];
+                inet_ntop(AF_INET, &a, h, sizeof(h));
+                gateway = h;
+                break;
+                }
+            }
+        fclose(f);
+        }
+    return (addr.Empty() && gateway.Empty()) ? -1 : 0;
     }
 
 void PosixPlatform::Log(const char* msg)

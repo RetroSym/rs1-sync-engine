@@ -491,6 +491,9 @@ RsSession::RsSession(RsPlatform& plat, const char* host, int port, const char* k
       iIndexComplete(false)
     {
     mirrorApproved = 0;
+    connectTimeout = 60;
+    unreachable = false;
+    lostConnection = false;
     if (iChunk < 4096)
         iChunk = RS_CHUNK;
     if (iChunk > RS_MAX_CHUNK)
@@ -720,6 +723,8 @@ int RsSession::Run()
         for (int i = 0; i < plan.Count(); i++)
             delete plan[i];
         }
+    if (iConn && iConn->Broken() && r != RS_ECANCEL)
+        lostConnection = true;
     Close();
     // the first sync with mirrored deletions asks before deleting anything;
     // after one that went through (nothing waiting, nothing refused) the
@@ -750,9 +755,10 @@ int RsSession::Run()
 int RsSession::Connect()
     {
     RsStr err;
-    iSock = iPlat.Connect(iHost.c(), iPort, 60, err);
+    iSock = iPlat.Connect(iHost.c(), iPort, connectTimeout > 0 ? connectTimeout : 60, err);
     if (!iSock)
         {
+        unreachable = true;
         error = "cannot reach ";
         error.Add(iHost).AddC(':').AddInt(iPort);
         if (!err.Empty())
@@ -1861,33 +1867,73 @@ void RsSession::Close()
 // --------------------------------------------------------------------------
 // finding the computer
 
+static void discover_send(RsUdp* u, const RsVec<RsStr>& targets, int port)
+    {
+    const char* msg = RS_PROTO " DISCOVER\n";
+    int ml = rs_strlen(msg);
+    for (int i = 0; i < targets.Count(); i++)
+        u->SendTo(targets[i].c(), port, msg, ml);
+    }
+
+static void add_target(RsVec<RsStr>& targets, const char* host)
+    {
+    if (!host || !*host || !rs_strcmp(host, "0.0.0.0"))
+        return;
+    for (int i = 0; i < targets.Count(); i++)
+        {
+        if (targets[i].Eq(host))
+            return;
+        }
+    targets.Append(RsStr(host));
+    }
+
 int rs_discover(RsPlatform& plat, int port, int timeoutMs, const RsVec<RsStr>* extraHosts,
                 RsVec<RsServerInfo*>& found, RsCallbacks* cb)
     {
     RsUdp* u = plat.OpenUdp();
     if (!u)
         return RS_ESYNC;
-    const char* msg = RS_PROTO " DISCOVER\n";
-    int ml = rs_strlen(msg);
-    u->SendTo("255.255.255.255", port, msg, ml);
-    u->SendTo("127.0.0.1", port, msg, ml);
+    // a limited broadcast does not always get through (some phones, some
+    // access points), so also this network's own broadcast address and the
+    // gateway: on an Android phone's hotspot the gateway is the server
+    RsVec<RsStr> targets;
+    add_target(targets, "255.255.255.255");
+    RsStr la, lm, lg, lb;
+    if (plat.LocalNet(la, lm, lg) == 0)
+        {
+        rs_bcast_addr(la.c(), lm.c(), lb);
+        add_target(targets, lb.c());
+        add_target(targets, lg.c());
+        }
+    add_target(targets, "127.0.0.1");
     if (extraHosts)
         {
         for (int i = 0; i < extraHosts->Count(); i++)
-            u->SendTo((*extraHosts)[i].c(), port, msg, ml);
+            add_target(targets, (*extraHosts)[i].c());
         }
-    rs_i64 end = plat.NowMs() + timeoutMs;
+    // UDP on Wi-Fi gets lost now and then: ask again every second
+    rs_i64 start = plat.NowMs();
+    rs_i64 end = start + timeoutMs;
+    rs_i64 nextSend = start;
+    int sends = 0;
     char buf[513];
     RsStr from;
     for (;;)
         {
         if (cb && cb->Cancelled())
             break;
-        rs_i64 left = end - plat.NowMs();
+        rs_i64 now = plat.NowMs();
+        rs_i64 left = end - now;
         if (left <= 0)
             break;
-        if (left > 500)
-            left = 500;
+        if (sends < 3 && now >= nextSend)
+            {
+            discover_send(u, targets, port);
+            sends++;
+            nextSend = now + 1000;
+            }
+        if (left > 250)
+            left = 250;
         int n = u->RecvFrom(buf, 512, (int)left, from);
         if (n <= 0)
             continue;
@@ -1899,7 +1945,7 @@ int rs_discover(RsPlatform& plat, int port, int timeoutMs, const RsVec<RsStr>* e
         if (bits.Count() < 3 || !bits[0].Eq(RS_PROTO))
             continue;
         rs_i64 sp = RS_DEFAULT_PORT;
-        if (!rs_parse_int(bits[2].c(), sp))
+        if (!rs_parse_int(bits[2].c(), sp) || sp < 1 || sp > 65535)
             sp = RS_DEFAULT_PORT;
         bool dup = false;
         for (int i = 0; i < found.Count(); i++)
@@ -1923,10 +1969,10 @@ int rs_discover(RsPlatform& plat, int port, int timeoutMs, const RsVec<RsStr>* e
     }
 
 int rs_probe(RsPlatform& plat, const char* host, int port, const char* key, const char* device,
-             const char* folder, RsStr& nameOrError)
+             const char* folder, RsStr& nameOrError, int timeoutSec)
     {
     RsStr err;
-    RsSocket* s = plat.Connect(host, port, 10, err);
+    RsSocket* s = plat.Connect(host, port, timeoutSec > 0 ? timeoutSec : 10, err);
     if (!s)
         {
         nameOrError = "cannot reach ";
@@ -1970,4 +2016,317 @@ int rs_probe(RsPlatform& plat, const char* host, int port, const char* key, cons
     }
     delete s;
     return result;
+    }
+
+// --------------------------------------------------------------------------
+// the server moved: find it again
+
+bool rs_ipv4_parse(const char* s, unsigned& out)
+    {
+    unsigned v = 0;
+    int parts = 0;
+    const char* p = s;
+    if (!p || !*p)
+        return false;
+    for (;;)
+        {
+        int digits = 0;
+        unsigned part = 0;
+        while (*p >= '0' && *p <= '9')
+            {
+            part = part * 10 + (unsigned)(*p - '0');
+            digits++;
+            p++;
+            if (digits > 3)
+                return false;
+            }
+        if (digits == 0 || part > 255)
+            return false;
+        v = (v << 8) | part;
+        parts++;
+        if (parts == 4)
+            break;
+        if (*p != '.')
+            return false;
+        p++;
+        }
+    if (*p)
+        return false;
+    out = v;
+    return true;
+    }
+
+void rs_ipv4_format(unsigned v, RsStr& out)
+    {
+    out.Clear();
+    for (int i = 3; i >= 0; i--)
+        {
+        out.AddInt((v >> (i * 8)) & 0xFF);
+        if (i)
+            out.AddC('.');
+        }
+    }
+
+void rs_bcast_addr(const char* addr, const char* mask, RsStr& out)
+    {
+    out.Clear();
+    unsigned a, m;
+    if (!rs_ipv4_parse(addr, a) || !rs_ipv4_parse(mask, m))
+        return;
+    // a sane netmask: leading ones, at least /8, and room for hosts
+    unsigned inv = ~m;
+    if ((inv & (inv + 1)) != 0 || (m >> 24) != 0xFF || inv == 0)
+        return;
+    rs_ipv4_format(a | inv, out);
+    }
+
+bool rs_off_net(RsPlatform& plat, const char* host)
+    {
+    unsigned h, a, m;
+    if (!host || !rs_ipv4_parse(host, h))
+        return false;          // a host name: only connecting can tell
+    RsStr la, lm, lg;
+    if (plat.LocalNet(la, lm, lg) != 0 || !rs_ipv4_parse(la.c(), a) || !rs_ipv4_parse(lm.c(), m))
+        return false;
+    unsigned inv = ~m;
+    if ((inv & (inv + 1)) != 0 || (m >> 24) != 0xFF || inv == 0)
+        return false;          // no sane netmask: do not guess
+    if ((h & m) == (a & m))
+        return false;
+    RsStr msg("saved address ");
+    msg.Add(host).Add(" is not on this network (here ").Add(la).AddC('/').Add(lm).AddC(')');
+    plat.Log(msg.c());
+    return true;
+    }
+
+struct RsCand
+    {
+    RsStr host;
+    int port;
+    };
+
+static void add_cand(RsVec<RsCand*>& c, const char* host, int port)
+    {
+    unsigned v;
+    if (!host || !*host)
+        return;
+    if (rs_ipv4_parse(host, v) && (v == 0 || v == 0xFFFFFFFFu))
+        return;                // names (a computer's host name) are fine too
+    for (int i = 0; i < c.Count(); i++)
+        {
+        if (c[i]->host.Eq(host) && c[i]->port == port)
+            return;
+        }
+    RsCand* n = new RsCand;
+    if (!n)
+        return;
+    n->host = host;
+    n->port = port;
+    c.Append(n);
+    }
+
+int rs_locate(RsPlatform& plat, const char* lastHost, int lastPort, const char* key,
+              const char* device, const char* folder, const char* wantName,
+              RsStr& host, int& port, RsStr& nameOrError, RsCallbacks* cb, int discoveryPort)
+    {
+    if (lastPort <= 0)
+        lastPort = RS_DEFAULT_PORT;
+    RsStr la, lm, lg;
+    bool haveNet = plat.LocalNet(la, lm, lg) == 0;
+    {
+    RsStr m("locate: here ");
+    m.Add(la.Empty() ? "?" : la.c()).Add(" mask ").Add(lm.Empty() ? "?" : lm.c())
+     .Add(" gateway ").Add(lg.Empty() ? "?" : lg.c());
+    plat.Log(m.c());
+    }
+    RsVec<RsStr> extra;
+    if (lastHost && *lastHost)
+        extra.Append(RsStr(lastHost));
+    RsVec<RsServerInfo*> found;
+    rs_discover(plat, discoveryPort, 3000, &extra, found, cb);
+    // the order to try: the server with the saved name, then any other that
+    // answered, then the gateway (an Android hotspot with discovery blocked),
+    // then the saved address once more (it may only have been slow)
+    RsVec<RsCand*> cands;
+    for (int pass = 0; pass < 2; pass++)
+        {
+        for (int i = 0; i < found.Count(); i++)
+            {
+            bool named = wantName && *wantName && found[i]->name.Eq(wantName);
+            if ((pass == 0) == named)
+                add_cand(cands, found[i]->host.c(), found[i]->port);
+            }
+        }
+    if (haveNet && !lg.Empty())
+        add_cand(cands, lg.c(), lastPort);
+    if (lastHost && *lastHost)
+        add_cand(cands, lastHost, lastPort);
+    {
+    RsStr m("locate: ");
+    m.AddInt(found.Count()).Add(" answered discovery, ").AddInt(cands.Count()).Add(" to try");
+    plat.Log(m.c());
+    }
+    for (int i = 0; i < found.Count(); i++)
+        delete found[i];
+    int result = RS_ESYNC;
+    RsStr denied;
+    for (int i = 0; i < cands.Count() && i < 8 && result != RS_OK; i++)
+        {
+        if (cb && cb->Cancelled())
+            break;
+        RsStr out;
+        int r = rs_probe(plat, cands[i]->host.c(), cands[i]->port, key, device, folder, out, 5);
+        RsStr m("locate: ");
+        m.Add(cands[i]->host).AddC(':').AddInt(cands[i]->port).Add(r == RS_OK ? " ok, " : " no, ").Add(out);
+        plat.Log(m.c());
+        if (r == RS_OK)
+            {
+            host = cands[i]->host;
+            port = cands[i]->port;
+            nameOrError = out;
+            result = RS_OK;
+            }
+        else if (!out.StartsWith("cannot reach") && denied.Empty())
+            denied = out;      // a RetroSync server that said no (another key)
+        }
+    for (int i = 0; i < cands.Count(); i++)
+        delete cands[i];
+    if (result != RS_OK)
+        {
+        if (cb && cb->Cancelled())
+            nameOrError = "stopped";
+        else if (!denied.Empty())
+            {
+            nameOrError = "found a RetroSync server on this network, but it said: ";
+            nameOrError.Add(denied);
+            }
+        else
+            {
+            nameOrError = "not found on this network";
+            }
+        }
+    return result;
+    }
+
+// --------------------------------------------------------------------------
+// one folder, the way the apps run it
+
+static void carry_counts(const RsStats& from, RsStats& to)
+    {
+    to.sent += from.sent;
+    to.got += from.got;
+    to.bytesSent += from.bytesSent;
+    to.bytesGot += from.bytesGot;
+    to.deletedLocal += from.deletedLocal;
+    to.deletedRemote += from.deletedRemote;
+    to.conflicts += from.conflicts;
+    to.mirrorDeleted += from.mirrorDeleted;
+    to.mirrorKept += from.mirrorKept;
+    }
+
+int rs_sync_folder(RsPlatform& plat, RsTarget& t, const RsFolder& folder, const char* key,
+                   const char* device, const char* stateDir, RsCallbacks* cb, int chunk,
+                   int pipeline, int approve, RsSession*& out)
+    {
+    out = 0;
+    RsStats carried;
+    int r = RS_ESYNC;
+    int drops = 0;
+    for (;;)
+        {
+        delete out;
+        out = new RsSession(plat, t.host.c(), t.port, key, device, folder, stateDir, cb,
+                            chunk, pipeline);
+        if (!out)
+            return RS_ESYNC;
+        out->mirrorApproved = approve;
+        if (t.gone)
+            {
+            // an earlier folder of this run found no server: say so at once
+            out->error = t.goneMsg;
+            out->unreachable = true;
+            return RS_ESYNC;
+            }
+        out->connectTimeout = t.searched ? 30 : t.quickTimeout;
+        if (!t.searched && !drops && rs_off_net(plat, t.host.c()))
+            {
+            // the phone is on another network than the saved address (the
+            // Android phone's hotspot instead of the home Wi-Fi): look for the
+            // server at once rather than wait for the old address to time out
+            out->unreachable = true;
+            out->error = "cannot reach ";
+            out->error.Add(t.host).AddC(':').AddInt(t.port).Add(" (not on this network)");
+            r = RS_ESYNC;
+            }
+        else
+            {
+            if (cb)
+                cb->Phase(drops ? RS_PHASE_RECONNECT : RS_PHASE_SYNC);
+            r = out->Run();
+            }
+        carry_counts(carried, out->stats);
+        if (r == RS_ECANCEL || (cb && cb->Cancelled()))
+            return r;
+        if (r == RS_ESYNC && out->unreachable)
+            {
+            if (!plat.NetUp())
+                {
+                // no Wi-Fi at all (none chosen, none in range): nothing to look for
+                t.gone = true;
+                t.goneMsg = out->error;
+                return r;
+                }
+            if (t.searched)
+                {
+                t.gone = true;
+                t.goneMsg = out->error;
+                return r;
+                }
+            t.searched = true;
+            RsStr m("cannot reach ");
+            m.Add(t.host).AddC(':').AddInt(t.port).Add(", looking for the server on this network");
+            plat.Log(m.c());
+            if (cb)
+                cb->Phase(RS_PHASE_FIND);
+            RsStr nh, msg;
+            int np = t.port;
+            if (rs_locate(plat, t.host.c(), t.port, key, device, folder.name.c(), t.name.c(),
+                          nh, np, msg, cb, t.discoveryPort) == RS_OK)
+                {
+                if (!nh.Eq(t.host.c()) || np != t.port)
+                    {
+                    RsStr mm("server moved: ");
+                    mm.Add(t.host).AddC(':').AddInt(t.port).Add(" -> ").Add(nh).AddC(':').AddInt(np);
+                    plat.Log(mm.c());
+                    t.moved = true;
+                    }
+                t.host = nh;
+                t.port = np;
+                if (!msg.Empty())
+                    t.name = msg;
+                continue;      // the same folder again, at the new address
+                }
+            if (cb && cb->Cancelled())
+                return RS_ECANCEL;
+            t.gone = true;
+            t.goneMsg = "cannot find ";
+            t.goneMsg.Add(t.name.Empty() ? "the server" : t.name.c()).Add(" on this network (")
+                .Add(msg).Add("; last seen at ").Add(t.host).AddC(':').AddInt(t.port).Add(")");
+            out->error = t.goneMsg;
+            return r;
+            }
+        if (out->lostConnection && drops < 2)
+            {
+            // Wi-Fi dropped or changed part way: the same folder once more,
+            // on a fresh connection (downloads and uploads resume)
+            drops++;
+            RsStr m("connection lost in ");
+            m.Add(folder.name).Add(", trying again (").AddInt(drops).Add(" of 2)");
+            plat.Log(m.c());
+            carry_counts(out->stats, carried);
+            plat.ResetNet();
+            continue;
+            }
+        return r;
+        }
     }

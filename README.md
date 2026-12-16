@@ -1,6 +1,6 @@
 # rs1-sync-engine
 
-Reusable parts of [RetroSync](https://github.com/manojanasuri16/RetroSync), which syncs folders between Nokia S60 3rd Edition phones (N82, N79, N95, E71 and others, FP1 and FP2) and an Android phone or a computer over Wi-Fi.
+Reusable parts of [RetroSync](https://github.com/RetroSym/RetroSync), which syncs folders between Nokia S60 3rd Edition phones (N82, N79, N95, E71 and others, FP1 and FP2) and an Android phone or a computer over Wi-Fi.
 
 This repo holds the engines and the protocol, so you can reuse them in your own sync tool:
 
@@ -35,7 +35,7 @@ The mirror-delete tests also run against the Kotlin jar when `kotlin/engine/buil
 
 ## Using the C++ engine
 
-Implement `rs_platform.h` (sockets, files, clock) for your target, then drive `rs_engine`. `cpp/pc/rs_posix.cpp` is a complete POSIX example and `cpp/pc/rssync_cli.cpp` shows a full sync. The engine uses no exceptions or RTTI and avoids the STL, so it builds with old toolchains. For Symbian, see the [S60 toolchain](https://github.com/manojanasuri16/symbian-s60v3-toolchain); the Symbian build is part of the RetroSync app repo and was not rebuilt from this layout.
+Implement `rs_platform.h` (sockets, files, clock) for your target, then drive `rs_engine`. `cpp/pc/rs_posix.cpp` is a complete POSIX example and `cpp/pc/rssync_cli.cpp` shows a full sync. The engine uses no exceptions or RTTI and avoids the STL, so it builds with old toolchains. For Symbian, see the [S60 toolchain](https://github.com/RetroSym/symbian-s60v3-toolchain); the Symbian build is part of the RetroSync app repo and was not rebuilt from this layout.
 
 Finding the server on any network (1.1.0): when the saved address does not answer, `rs_locate()` asks on every route that can reach it (UDP broadcast, this network's broadcast address, the gateway, which is the Android phone when the client is on its hotspot, and the saved address), then logs in with the pairing key to each server that answers, so only the right server counts. `rs_sync_folder()` does this once per run, resumes a dropped connection twice at most, and skips straight to the search when the saved address is not on the current network (`rs_off_net()`). Implement `RsPlatform::LocalNet()` for this; `cpp/tests/test_network.py` covers moved servers, a hotspot gateway, a wrong key and dropped connections. Not yet tried on a phone.
 

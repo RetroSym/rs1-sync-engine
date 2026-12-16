@@ -49,6 +49,10 @@ QR: `qr_scan.h` decodes a camera frame and parses the pairing payload; `cpp/engi
 
 All keys, device ids and addresses in the tests are synthetic (for example key `0123456789abcdef0123456789abcdef`, documentation address `192.168.1.23`). No real captures, logs or credentials are included.
 
+## Credit
+
+If you build on this, a link back to this repository is appreciated.
+
 ## Licence
 
 MIT, see `LICENSE`. quirc is ISC licensed, Copyright (C) 2010-2012 Daniel Beer, and keeps its own `cpp/third_party/quirc/LICENSE`. See `cpp/THIRD-PARTY.md`.

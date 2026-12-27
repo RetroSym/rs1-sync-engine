@@ -10,7 +10,7 @@ on Linux, Windows and macOS.  See ../protocol/PROTOCOL.md for the wire protocol
 and ../README.md for what it does and does not do.
 
     retrosyncd.py init                 write a starter config file
-    retrosyncd.py key [--device n79]   make a key for a phone
+    retrosyncd.py key [--device phone] make a key for a phone
     retrosyncd.py serve                run the server
     retrosyncd.py status               what each folder has, and what is pending
     retrosyncd.py discover             listen for phones looking for a server
@@ -431,7 +431,7 @@ TEMPLATE = """\
 # retrosyncd.conf -- RetroSync on the computer
 #
 # 1. Pick a folder below, and the phone it belongs to.
-# 2. Run:  retrosyncd.py key --device n79
+# 2. Run:  retrosyncd.py key --device phone
 #    and paste the printed key into the app on the phone (Servers > Add server).
 # 3. Run:  retrosyncd.py serve
 
@@ -448,11 +448,11 @@ retain_days = 30
 # on_sync = curl -fsS -X POST "http://127.0.0.1:8384/rest/db/scan?folder=phone"
 on_sync =
 
-[device:n79]
+[device:phone]
 key = PASTE_KEY_HERE
 
 [folder:photos]
-device = n79
+device = phone
 path = ~/retrosync/photos
 mode = twoway
 ignores = *.tmp, ~$*
@@ -847,14 +847,14 @@ def cmd_init(args):
     with open(path, "w", encoding="utf-8") as f:
         f.write(TEMPLATE)
     print("wrote %s" % path)
-    print("next: retrosyncd.py key --device n79")
+    print("next: retrosyncd.py key --device phone")
 
 
 def cmd_key(args):
     import secrets
     key = secrets.token_hex(16)
     print("# paste into RetroSync on the phone (Servers > this server > key)")
-    print("[device:%s]" % (args.device or "n79"))
+    print("[device:%s]" % (args.device or "phone"))
     print("key = %s" % key)
 
 
@@ -954,7 +954,7 @@ def main(argv=None):
     sp.set_defaults(func=cmd_init)
 
     sp = sub.add_parser("key", help="print a key for a phone")
-    sp.add_argument("--device", default="n79")
+    sp.add_argument("--device", default="phone")
     sp.set_defaults(func=cmd_key)
 
     sp = sub.add_parser("serve", help="run the server")
